@@ -1,0 +1,74 @@
+# Gitea Actions build of the U64E-II firmware (git.loudai.nl, usbsid/1541ultimate_usbsid).
+# Gitea runs .gitea/workflows/ and ignores .github/workflows/ when this directory
+# exists; upstream's build.yml needs GideonZ's self-hosted runner and image.
+#
+# Builds update.ue2 and update.cfw with the make targets upstream uses: the ESP32
+# u64ctrl firmware (embedded in update.ue2; cached on software/esp_depends.txt),
+# then u64ii_no_esp. Job image: Dockerfile.ci, kept outside this repo.
+# Secrets (organization usbsid): REGISTRY_USERNAME, REGISTRY_PASSWORD.
+
+name: U64-II build
+
+on:
+  push:
+    branches:
+      - 'sid_trace_io'
+      - 'usbsid*'
+      - 'usbsid/**'
+  workflow_dispatch:
+
+jobs:
+  u64ii:
+    name: U64-II firmware
+    runs-on: ubuntu-22.04
+    container:
+      image: registry.loudai.nl/sbdocker/u64-build:idf5.3.1-gcc11.3.0
+      credentials:
+        username: ${{ secrets.REGISTRY_USERNAME }}
+        password: ${{ secrets.REGISTRY_PASSWORD }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Generate version string
+        run: echo "GIT_VERSION=$(git describe --tags --always)" >> "$GITHUB_ENV"
+
+      - name: Determine ESP32 dependencies
+        run: make esp_depends
+
+      - name: Cache ESP32 u64ctrl firmware
+        id: cache-esp32
+        uses: actions/cache@v4
+        with:
+          path: |
+            software/u64ctrl/build/u64ctrl.bin
+            software/u64ctrl/build/bootloader/bootloader.bin
+            software/u64ctrl/build/partition_table/partition-table.bin
+          key: u64ctrl-${{ hashFiles('software/esp_depends.txt') }}
+
+      - name: Build ESP32 u64ctrl firmware (skipped when cached)
+        if: steps.cache-esp32.outputs.cache-hit != 'true'
+        run: |
+          source "$IDF_PATH/export.sh" > /dev/null
+          make esp32_u64ctrl
+
+      - name: Build U64-II software
+        run: |
+          make u64ii_no_esp
+          mv update.ue2 "update_${GIT_VERSION}.ue2"
+          mv update.cfw "update_${GIT_VERSION}.cfw"
+
+      - name: Upload update files
+        uses: actions/upload-artifact@v4
+        with:
+          name: u64ii-update-${{ env.GIT_VERSION }}
+          path: |
+            update_${{ env.GIT_VERSION }}.ue2
+            update_${{ env.GIT_VERSION }}.cfw
+          if-no-files-found: error
