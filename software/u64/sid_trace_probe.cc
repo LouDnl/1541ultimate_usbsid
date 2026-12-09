@@ -60,7 +60,7 @@
 #define STRP_LOG_RECORDS  (1024 * 1024)
 #define STRP_HDR_SIZE     16
 #define STRP_FPGA_XC7A50T 2
-#define STRP_MAX_POPS     256
+#define STRP_MAX_POPS     2048
 #define STRP_FILE_CHUNK   4096
 #define STRP_INFO_SIZE    24
 #define STRP_INFO_MS      1000
@@ -488,7 +488,7 @@ void SidTraceProbe :: start()
     }
 
     // Snapshot before anything is written.
-    uint8_t count_before = C64_SIDTRACE_COUNT;
+    uint16_t count_before = C64_SIDTRACE_COUNT;
     uint8_t status_before = C64_SIDTRACE_STATUS;
     uint8_t enable_before = C64_SIDTRACE_ENABLE;
 
@@ -549,15 +549,15 @@ void SidTraceProbe :: start()
     C64_SIDTRACE_ENABLE = enable_value;
     C64_SIDTRACE_STATUS = SIDTRACE_STAT_OVERFLOW;
 
-    uint8_t count_after = C64_SIDTRACE_COUNT;
+    uint16_t count_after = C64_SIDTRACE_COUNT;
     uint8_t status_after = C64_SIDTRACE_STATUS;
     uint8_t enable_after = C64_SIDTRACE_ENABLE;
 
-    hello[0] = count_before;
+    hello[0] = (count_before > 255) ? 255 : (uint8_t)count_before;
     hello[1] = status_before;
     hello[2] = enable_before;
     hello[3] = enable_value;
-    hello[4] = count_after;
+    hello[4] = (count_after > 255) ? 255 : (uint8_t)count_after;
     hello[5] = status_after;
     hello[6] = enable_after;
     hello[7] = C64_CORE_VERSION;
