@@ -26,8 +26,15 @@ static UsbSidDriver * volatile usbsid_active = NULL;
 static SemaphoreHandle_t usbsid_mutex = NULL;
 
 // Transmit buffer, uncached like the AX88772 tx buffer when the data cache is on
-static uint8_t usbsid_tx_block[USBSID_MAX_PACKET] __attribute__((aligned(4)));
+static uint8_t usbsid_tx_block[USBSID_MAX_OUT] __attribute__((aligned(4)));
 #define USBSID_TX ((uint8_t *)(((uint32_t)usbsid_tx_block) | BIT31))
+
+// Receive buffer, same rules as transmit buffer
+static uint8_t usbsid_rx_block[USBSID_MAX_PACKET] __attribute__((aligned(4)));
+#define USBSID_RX ((uint8_t *)(((uint32_t)usbsid_rx_block) | BIT31))
+
+// Set after failed read: late reply bytes may wait in IN endpoint
+static bool usbsid_in_stale = false;
 
 // Mutex outlives every driver instance; created once on first use
 static SemaphoreHandle_t usbsid_lock(void)
@@ -46,6 +53,13 @@ static SemaphoreHandle_t usbsid_lock(void)
 // bulk_out timeout: hardware timeout (8 kHz units, 0.5 s) and semaphore wait (ticks)
 #define USBSID_BULK_TIMEOUT 4000
 #define USBSID_LOCK_TICKS (5 * configTICK_RATE_HZ)
+
+// bulk_in: per attempt timeout in 8 kHz units; retries after failed attempt
+#define USBSID_IN_UNITS_PER_MS 8
+#define USBSID_IN_RETRIES      1
+// Drain of ZLP or late data: 5 ms, no retry; result ignored
+#define USBSID_DRAIN_TIMEOUT   40
+#define USBSID_DRAIN_READS     4
 
 /*********************************************************************
 / Driver
@@ -137,6 +151,7 @@ void UsbSidDriver :: install(UsbInterface *intf)
         return;
     }
     registered = true;
+    usbsid_in_stale = false; // DTR set flushed board fifo
     usbsid_active = this;
     xSemaphoreGive(lock);
     printf("USBSID-Pico ready\n");
@@ -172,6 +187,16 @@ int UsbSidDriver :: sendPacket(const uint8_t *pkt, int len)
     return host->bulk_out(&bulk_out_pipe, USBSID_TX, len, USBSID_BULK_TIMEOUT);
 }
 
+int UsbSidDriver :: recvPacket(uint8_t *buf, int len, int timeout, int retries)
+{
+    // bulk_in reads on after short packet: len must match reply size
+    int res = host->bulk_in(&bulk_in_pipe, USBSID_RX, len, timeout, retries);
+    if (res > 0) {
+        memcpy(buf, USBSID_RX, (res > len) ? len : res);
+    }
+    return res;
+}
+
 /*********************************************************************
 / Public API
 /*********************************************************************/
@@ -182,7 +207,7 @@ bool usbsid_present()
 
 int usbsid_send(const uint8_t *pkt, int len)
 {
-    if ((len <= 0) || (len > USBSID_MAX_PACKET) || !usbsid_active) {
+    if ((len <= 0) || (len > USBSID_MAX_OUT) || !usbsid_active) {
         return -1;
     }
     SemaphoreHandle_t lock = usbsid_lock();
@@ -193,6 +218,85 @@ int usbsid_send(const uint8_t *pkt, int len)
     UsbSidDriver *drv = usbsid_active;
     if (drv) {
         res = drv->sendPacket(pkt, len);
+    }
+    xSemaphoreGive(lock);
+    return res;
+}
+
+// Drained bytes, written under usbsid_mutex only
+static uint8_t usbsid_junk[USBSID_MAX_PACKET];
+
+// Reads until no full packet arrives; drops ZLP and late reply bytes
+static void usbsid_drain(UsbSidDriver *drv)
+{
+    for (int i = 0; i < USBSID_DRAIN_READS; i++) {
+        if (drv->recvPacket(usbsid_junk, USBSID_MAX_PACKET, USBSID_DRAIN_TIMEOUT, 0) != USBSID_MAX_PACKET) {
+            break;
+        }
+    }
+}
+
+int usbsid_transfer(const uint8_t *out, int out_len, uint8_t *in, int in_len, int timeout_ms)
+{
+    if (!in) {
+        in_len = 0;
+    }
+    if ((out_len < 0) || (out_len > USBSID_MAX_PACKET) || (in_len < 0) || (in_len > USBSID_MAX_PACKET)) {
+        return USBSID_ERR_LENGTH;
+    }
+    if (!out_len && !in_len) {
+        return USBSID_ERR_LENGTH;
+    }
+    if (!usbsid_active) {
+        return USBSID_ERR_NO_DEVICE;
+    }
+    SemaphoreHandle_t lock = usbsid_lock();
+    if (!lock || !xSemaphoreTake(lock, USBSID_LOCK_TICKS)) {
+        return USBSID_ERR_OUT;
+    }
+    UsbSidDriver *drv = usbsid_active;
+    if (!drv) {
+        xSemaphoreGive(lock);
+        return USBSID_ERR_NO_DEVICE;
+    }
+    int res;
+    if (out_len) {
+        if (usbsid_in_stale) {
+            usbsid_drain(drv);
+            usbsid_in_stale = false;
+        }
+        res = drv->sendPacket(out, out_len);
+        if (res != out_len) {
+            xSemaphoreGive(lock);
+            return USBSID_ERR_OUT;
+        }
+    }
+    res = 0;
+    if (!in_len) {
+        usbsid_in_stale = true; // packet may produce reply nobody reads
+    } else {
+        // Descriptor timeout field is 16 bit: 1 to 8191 ms
+        if (timeout_ms < 1) {
+            timeout_ms = 1;
+        } else if (timeout_ms > 8191) {
+            timeout_ms = 8191;
+        }
+        int units = timeout_ms * USBSID_IN_UNITS_PER_MS;
+        res = drv->recvPacket(in, in_len, units, out_len ? USBSID_IN_RETRIES : 0);
+        if (res != in_len) {
+            if (out_len) {
+                usbsid_in_stale = true;
+            }
+            res = USBSID_ERR_IN;
+        } else {
+            if (!out_len) {
+                usbsid_in_stale = false; // reply of earlier send consumed
+            }
+            if (in_len == USBSID_MAX_PACKET) {
+                // Full size reply ends with ZLP
+                drv->recvPacket(usbsid_junk, USBSID_MAX_PACKET, USBSID_DRAIN_TIMEOUT, 0);
+            }
+        }
     }
     xSemaphoreGive(lock);
     return res;
@@ -224,6 +328,7 @@ void usbsid_set_clock(bool ntsc)
 /*********************************************************************/
 UsbSidPacker :: UsbSidPacker()
 {
+    npk = 0;
     groups = 0;
     packet_count = 0;
     write_count = 0;
@@ -232,7 +337,8 @@ UsbSidPacker :: UsbSidPacker()
 
 void UsbSidPacker :: add(uint8_t reg, uint8_t val, uint16_t cycles)
 {
-    uint8_t *g = &pkt[1 + 4 * groups];
+    uint8_t *p = &pkt[npk * USBSID_MAX_PACKET];
+    uint8_t *g = &p[1 + 4 * groups];
     g[0] = reg;
     g[1] = val;
     g[2] = (uint8_t)(cycles >> 8);
@@ -240,22 +346,38 @@ void UsbSidPacker :: add(uint8_t reg, uint8_t val, uint16_t cycles)
     groups++;
     write_count++;
     if (groups >= USBSID_MAX_CYCLED) {
-        flush();
+        // Close packet, pad to 64 bytes to keep the transfer packet aligned
+        int len = 1 + 4 * groups;
+        p[0] = (uint8_t)((USBSID_TYPE_CYCLED << 6) | (len - 1));
+        memset(&p[len], 0, USBSID_MAX_PACKET - len);
+        groups = 0;
+        npk++;
+        if (npk >= USBSID_OUT_PACKETS) {
+            flush();
+        }
     }
 }
 
 void UsbSidPacker :: flush(void)
 {
-    if (!groups) {
+    int total = npk * USBSID_MAX_PACKET;
+    int count = npk;
+    if (groups) {
+        uint8_t *p = &pkt[total];
+        int len = 1 + 4 * groups;
+        // Low 6 bits = bytes after the header (len - 1)
+        p[0] = (uint8_t)((USBSID_TYPE_CYCLED << 6) | (len - 1));
+        total += len;
+        count++;
+    }
+    if (!count) {
         return;
     }
-    int len = 1 + 4 * groups;
-    // Low 6 bits = bytes after the header (len - 1)
-    pkt[0] = (uint8_t)((USBSID_TYPE_CYCLED << 6) | (len - 1));
-    if (usbsid_send(pkt, len) != len) {
+    if (usbsid_send(pkt, total) != total) {
         error_count++; // dropped
     }
-    packet_count++;
+    packet_count += count;
+    npk = 0;
     groups = 0;
 }
 
