@@ -615,8 +615,11 @@ void C64::end_stopped_session(bool stopped_it)
     }
 }
 
+extern void sid_trace_probe_c64_reset(void); // u64/sid_trace_probe.cc
+
 void C64::reset(void)
 {
+    sid_trace_probe_c64_reset();
     C64_MODE = MODE_NORMAL;
     C64_MODE = C64_MODE_RESET;
     ioWrite8(ITU_TIMER, 20);

@@ -81,7 +81,7 @@ static struct t_cfg_definition strp_cfg[] = {
     { CFG_STRP_PPRIO,  CFG_TYPE_ENUM,   "Poll priority", "%s", strp_pprios, 0, 1,  STRP_PRIO_REALTIME },
     { CFG_STRP_PMODE,  CFG_TYPE_ENUM,   "Poll mode",    "%s", strp_pmodes,  0, 1,  STRP_PMODE_YIELD },
     { CFG_STRP_MAP,    CFG_TYPE_STRING, "USBSID SID map", "%s", NULL,       0, 8,  (int)"0123" },
-    { CFG_STRP_LAT,    CFG_TYPE_VALUE,  "USBSID latency (cycles)", "%d", NULL, 1000, 1000000, 40000 },
+    { CFG_STRP_LAT,    CFG_TYPE_VALUE,  "USBSID latency (cycles)", "%d", NULL, 1000, 1000000, 5000 },
     { CFG_TYPE_END,    CFG_TYPE_END,    "",             "",   NULL,         0, 0,   0 } };
 
 class SidTraceProbe
@@ -144,6 +144,7 @@ class SidTraceProbe
     volatile uint32_t ring_tail_usb;
     TaskHandle_t usb_handle;
     volatile bool usb_stop;
+    volatile bool usb_reset_req; // C64 reset seen: reset the board's SIDs behind queued writes
     volatile bool usb_abort;
     volatile bool usb_done;
     UsbSidPacker *packer;
@@ -186,6 +187,7 @@ class SidTraceProbe
     void flushBatch(uint8_t status);
     void writeLog(const uint8_t *end_body, const uint8_t *stats_body, int stats_len);
 public:
+    void requestUsbReset() { if (running && use_usb) usb_reset_req = true; }
     SidTraceProbe();
     ~SidTraceProbe() {}
 };
@@ -211,7 +213,7 @@ SidTraceProbe :: SidTraceProbe()
     use_usb = false;
     active_map[0] = 0;
     parseMap(NULL);
-    usb_lat = 40000;
+    usb_lat = 5000;
     ring_tail_usb = 0;
     usb_handle = NULL;
     usb_stop = false;
@@ -250,6 +252,15 @@ SidTraceProbe :: SidTraceProbe()
 }
 
 static SidTraceProbe *sidTraceProbe;
+
+// Called by C64::reset: resets the board's SIDs, as a C64 reset resets a real SID.
+void sid_trace_probe_c64_reset(void)
+{
+    if (sidTraceProbe) {
+        sidTraceProbe->requestUsbReset();
+    }
+}
+
 static void init(void *_a, void *_b)
 {
     sidTraceProbe = new SidTraceProbe();
@@ -263,8 +274,12 @@ void SidTraceProbe :: S_task(void *context)
 
 void SidTraceProbe :: task()
 {
-    // Seeded from config: no autostart when Output was saved as On.
-    bool prev_wanted = cfg->get_value(CFG_STRP_OUTPUT) != STRP_OUT_OFF;
+    // Seeded from config: UDP and file outputs never autostart. A saved USB
+    // output starts once the board is enumerated.
+    int boot_mode = cfg->get_value(CFG_STRP_OUTPUT);
+    bool prev_wanted = boot_mode != STRP_OUT_OFF;
+    bool boot_pending = (boot_mode == STRP_OUT_USB) || (boot_mode == STRP_OUT_USB_UDP);
+    uint16_t boot_seen = 0; // ms timer when the board was first seen
     bool retry = false; // start refused while the previous USB or poll task ran
     while (1) {
         vTaskDelay(1);
@@ -288,12 +303,23 @@ void SidTraceProbe :: task()
                     retry = !running && (!usb_done || !poll_done);
                 }
             }
+        } else if (wanted && boot_pending && usbsid_present()) {
+            // Let the board finish enumerating before the first start
+            if (!boot_seen) {
+                boot_seen = getMsTimer() | 1;
+            } else if ((uint16_t)(getMsTimer() - boot_seen) > 1500) {
+                boot_pending = false;
+                start();
+                retry = !running && (!usb_done || !poll_done);
+            }
         } else if (wanted && (!prev_wanted || (retry && usb_done && poll_done))) {
+            boot_pending = false;
             start();
             retry = !running && (!usb_done || !poll_done);
         }
         if (!wanted) {
             retry = false;
+            boot_pending = false;
         }
         prev_wanted = wanted;
         if (running) {
@@ -437,6 +463,7 @@ void SidTraceProbe :: start()
     usb_first = true;
     usb_dead = false;
     usb_stop = usb_abort = false;
+    usb_reset_req = false;
     usb_writes = usb_packets = usb_errors = usb_filler = 0;
     usb_max_send_ms = usb_max_send_ms_sec = ring_max_fill_usb = 0;
     info_ms = info_acc_ms = 0;
@@ -514,6 +541,7 @@ void SidTraceProbe :: start()
     }
 
     if (use_usb) {
+        usbsid_command(USBSID_CMD_RESET_SID); // clears SIDs a previous run left sounding
         usbsid_command(USBSID_CMD_UNMUTE);
         usbsid_set_clock((C64_VIDEOFORMAT & 0x08) != 0); // bit 3: NTSC clock ref
     }
@@ -754,6 +782,13 @@ void SidTraceProbe :: usbTask()
         if (usb_abort) {
             break;
         }
+        if (usb_reset_req && !usb_dead && (ring_tail_usb == ring_head)) {
+            // Behind every write queued before the C64 reset
+            usb_reset_req = false;
+            usbFlush();
+            usbsid_command(USBSID_CMD_RESET_SID);
+            usb_first = true;
+        }
         if (usb_stop && (ring_tail_usb == ring_head)) {
             break;
         }
@@ -816,15 +851,16 @@ void SidTraceProbe :: usbConvert(uint32_t rec)
         usb_first = false;
         usb_pending = usb_lat; // first write: D cycles fill the board buffer
     }
-    while (usb_pending > STRP_USB_MAXDELAY) {
+    // Subtract board's extra cycle per delay word, fillers included
+    while (usb_pending > STRP_USB_MAXDELAY + 1) {
         if (usb_abort) {
             return;
         }
         usbAdd((uint8_t)((usb_map[0] << 5) | STRP_USB_FILLER), 0, STRP_USB_MAXDELAY);
-        usb_pending -= STRP_USB_MAXDELAY;
+        usb_pending -= STRP_USB_MAXDELAY + 1;
         usb_filler++;
     }
-    usbAdd(reg, val, (uint16_t)usb_pending);
+    usbAdd(reg, val, (uint16_t)(usb_pending ? usb_pending - 1 : 0));
     usb_pending = 0;
 }
 
