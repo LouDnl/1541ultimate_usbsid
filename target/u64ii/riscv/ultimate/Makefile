@@ -156,6 +156,7 @@ SRCS_CC	 =  u64ii_init.cc \
 			dos.cc \
 			network_target.cc \
 			control_target.cc \
+			usbsid_target.cc \
 			filetype_tap.cc \
 			socket_stream.cc \
 			rmii_interface.cc \
